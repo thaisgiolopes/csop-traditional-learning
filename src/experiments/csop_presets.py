@@ -188,7 +188,19 @@ def build_csop_configs(
                             }
                             else None
                         ),
-                        parameters={"n_splits": n_splits},
+                        parameters={
+                            "n_splits": n_splits,
+                            **(
+                                {
+                                    "train_max_size": 320,
+                                    "validation_min_size": 330,
+                                    "validation_max_size": 400,
+                                    "test_min_size": 410,
+                                }
+                                if split_strategy == "fixed_size_bands"
+                                else {}
+                            ),
+                        },
                     ),
                     model=ModelConfig(
                         model_type="lightgbm",

@@ -216,6 +216,38 @@ class DatasetSplitConfig:
                 raise TypeError("time_series_size n_splits must be an integer.")
             if n_splits < 2:
                 raise ValueError("time_series_size n_splits must be at least 2.")
+        elif self.strategy == "fixed_size_bands":
+            if self.test_ratio is not None or self.validation_size is not None:
+                raise ValueError(
+                    "fixed_size_bands uses size boundaries instead of ratios."
+                )
+            n_splits = self.parameters.get("n_splits", 5)
+            if isinstance(n_splits, bool) or not isinstance(n_splits, int):
+                raise TypeError("fixed_size_bands n_splits must be an integer.")
+            if n_splits < 2:
+                raise ValueError("fixed_size_bands n_splits must be at least 2.")
+            boundaries = {
+                "train_max_size": self.parameters.get("train_max_size", 320),
+                "validation_min_size": self.parameters.get(
+                    "validation_min_size", 330
+                ),
+                "validation_max_size": self.parameters.get(
+                    "validation_max_size", 400
+                ),
+                "test_min_size": self.parameters.get("test_min_size", 410),
+            }
+            if any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in boundaries.values()
+            ):
+                raise TypeError("fixed_size_bands boundaries must be integers.")
+            if not (
+                boundaries["train_max_size"]
+                < boundaries["validation_min_size"]
+                <= boundaries["validation_max_size"]
+                < boundaries["test_min_size"]
+            ):
+                raise ValueError("fixed_size_bands boundaries must be ordered.")
         elif self.strategy == "graph_transfer":
             if self.test_ratio is not None or self.validation_size is not None:
                 raise ValueError(

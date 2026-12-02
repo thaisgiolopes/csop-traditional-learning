@@ -257,3 +257,86 @@ def split_dataset_by_future_groups(
         Dataset([samples[index] for index in development_indices], dataset.metadata),
         Dataset([samples[index] for index in test_indices], dataset.metadata),
     )
+
+
+def split_dataset_by_size_bands(
+    dataset: Dataset,
+    groups: list[int],
+    *,
+    n_splits: int = 5,
+    random_state: int | None = 42,
+    train_max_size: int = 320,
+    validation_min_size: int = 330,
+    validation_max_size: int = 400,
+    test_min_size: int = 410,
+) -> tuple[Dataset, Dataset, list[tuple[Dataset, Dataset]]]:
+    """Create fixed train/validation/test size bands and nonrepeating folds.
+
+    Every sample in the train band is available to every fold. Validation
+    samples come from the validation band and are partitioned by stratified
+    K-fold, so each validation sample appears exactly once. The returned
+    development dataset combines train and validation bands for the final
+    model refit; the final test band remains isolated.
+    """
+    if len(groups) != dataset.num_samples:
+        raise ValueError("groups must contain one value per dataset sample.")
+    if isinstance(n_splits, bool) or not isinstance(n_splits, int):
+        raise TypeError("n_splits must be an integer.")
+    if n_splits < 2:
+        raise ValueError("n_splits must be at least 2.")
+    if not (
+        train_max_size < validation_min_size
+        <= validation_max_size < test_min_size
+    ):
+        raise ValueError("Size bands must be ordered and must not overlap.")
+
+    samples = dataset.samples
+    train_indices = [
+        index for index, size in enumerate(groups) if size <= train_max_size
+    ]
+    validation_indices = [
+        index
+        for index, size in enumerate(groups)
+        if validation_min_size <= size <= validation_max_size
+    ]
+    test_indices = [
+        index for index, size in enumerate(groups) if size >= test_min_size
+    ]
+    if not train_indices or not validation_indices or not test_indices:
+        raise ValueError("Dataset must contain samples in all three size bands.")
+    assigned_indices = set(train_indices + validation_indices + test_indices)
+    if len(assigned_indices) != dataset.num_samples:
+        raise ValueError("Some size groups fall outside the configured bands.")
+
+    validation_strata = [groups[index] for index in validation_indices]
+    counts = Counter(validation_strata)
+    if min(counts.values()) < n_splits:
+        raise ValueError(
+            "Each validation size group must contain at least n_splits "
+            "samples for nonrepeating stratified validation folds."
+        )
+
+    train_dataset = Dataset(
+        [samples[index] for index in train_indices], dataset.metadata
+    )
+    validation_dataset = Dataset(
+        [samples[index] for index in validation_indices], dataset.metadata
+    )
+    development_dataset = Dataset(
+        [samples[index] for index in train_indices + validation_indices],
+        dataset.metadata,
+    )
+    test_dataset = Dataset([samples[index] for index in test_indices], dataset.metadata)
+
+    splitter = StratifiedKFold(
+        n_splits=n_splits, shuffle=True, random_state=random_state
+    )
+    validation_samples = validation_dataset.samples
+    folds = []
+    for _, fold_indices in splitter.split(validation_dataset.X, validation_strata):
+        fold_validation = Dataset(
+            [validation_samples[index] for index in fold_indices],
+            dataset.metadata,
+        )
+        folds.append((train_dataset, fold_validation))
+    return development_dataset, test_dataset, folds

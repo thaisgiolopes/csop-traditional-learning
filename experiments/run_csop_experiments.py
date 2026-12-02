@@ -101,11 +101,17 @@ def _add_run_arguments(
         )
         parser.add_argument(
             "--split-strategy",
-            choices=("random", "stratified_kfold", "time_series_size"),
+            choices=(
+                "random",
+                "stratified_kfold",
+                "time_series_size",
+                "fixed_size_bands",
+            ),
             default="stratified_kfold",
             help=(
                 "Use a random train/validation split, stratified folds, or "
-                "forward folds by ordered subgraph size."
+                "forward folds by ordered subgraph size, or fixed train/"
+                "validation/test size bands (10-320, 330-400, 410-500)."
             ),
         )
         parser.add_argument(
@@ -237,10 +243,10 @@ def _build_configs(
         )
     if folds < 2:
         raise ValueError("--folds must be at least 2.")
-    if split_strategy == "stratified_kfold" and samples < folds:
+    if split_strategy in {"stratified_kfold", "fixed_size_bands"} and samples < folds:
         raise ValueError(
             "--samples must be at least --folds so every size is represented "
-            "in each stratified test fold."
+            "in each stratified validation fold."
         )
     if max_attempts <= 0:
         raise ValueError("--max-attempts must be positive.")
@@ -255,6 +261,19 @@ def _build_configs(
             raise ValueError(
                 "time_series_size requires equally spaced target sizes."
             )
+    if split_strategy == "fixed_size_bands":
+        if not any(size <= 320 for size in sizes):
+            raise ValueError(
+                "fixed_size_bands requires sizes in the train band (<=320)."
+            )
+        if not any(330 <= size <= 400 for size in sizes):
+            raise ValueError(
+                "fixed_size_bands requires sizes in the validation band (330-400)."
+            )
+        if not any(size >= 410 for size in sizes):
+            raise ValueError(
+                "fixed_size_bands requires sizes in the test band (>=410)."
+            )
     return build_csop_configs(
         datasets=graphs,
         subgraph_sizes=sizes,
@@ -265,8 +284,10 @@ def _build_configs(
         node_features=node_features,
         node_scope=node_scope,
         n_splits=folds,
-        test_ratio=test_ratio,
-        validation_size=validation_size,
+        test_ratio=(None if split_strategy == "fixed_size_bands" else test_ratio),
+        validation_size=(
+            None if split_strategy != "random" else validation_size
+        ),
         split_strategy=split_strategy,
         output_paths=_output_paths(output_root),
     )
@@ -298,16 +319,21 @@ def _validate_config(config: ExperimentConfig) -> tuple[int, int]:
     sample_count = config.subgraph_generation.sample_count
     folds = config.dataset_split.parameters.get("n_splits", 5)
     test_ratio = config.dataset_split.test_ratio or 0.2
-    minimum_samples_per_size = math.ceil(folds / (1 - test_ratio))
+    minimum_samples_per_size = (
+        folds
+        if config.dataset_split.strategy == "fixed_size_bands"
+        else math.ceil(folds / (1 - test_ratio))
+    )
     if (
-        config.dataset_split.strategy in {"stratified_kfold", "time_series_size"}
+        config.dataset_split.strategy in {
+            "stratified_kfold", "time_series_size", "fixed_size_bands"
+        }
         and sample_count < minimum_samples_per_size
     ):
         raise ValueError(
             f"{config.graph.source} k={target_size}: samples ({sample_count}) "
             f"must be at least {minimum_samples_per_size} per size to reserve "
-            "the final test set and retain enough development samples for "
-            "cross-validation at the configured test ratio."
+            "to form the configured stratified validation folds."
         )
     return vertex_count, edge_count
 

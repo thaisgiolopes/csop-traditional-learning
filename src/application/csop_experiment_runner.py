@@ -21,6 +21,7 @@ from src.dataset.loader import DatasetLoader
 from src.dataset.splitter import (
     split_dataset_by_ordered_groups,
     split_dataset_by_future_groups,
+    split_dataset_by_size_bands,
     split_dataset_stratified_holdout,
     split_dataset_stratified_kfold,
     split_dataset_three_way,
@@ -474,9 +475,37 @@ def _run_size_cross_validation(
     """Cross-validate on development data and evaluate a held-out test set."""
     n_splits = config.dataset_split.parameters.get("n_splits", 5)
     strata = [sample_sizes[sample.sample_id] for sample in dataset.samples]
-    test_ratio = config.dataset_split.test_ratio or 0.2
+    test_ratio = (
+        None
+        if config.dataset_split.strategy == "fixed_size_bands"
+        else config.dataset_split.test_ratio or 0.2
+    )
+    size_band_folds = None
     with track_stage("external_test_holdout"):
-        if config.dataset_split.strategy == "time_series_size":
+        if config.dataset_split.strategy == "fixed_size_bands":
+            (
+                development_dataset,
+                test_dataset,
+                size_band_folds,
+            ) = split_dataset_by_size_bands(
+                dataset,
+                strata,
+                n_splits=n_splits,
+                random_state=config.dataset_split.random_state,
+                train_max_size=config.dataset_split.parameters.get(
+                    "train_max_size", 320
+                ),
+                validation_min_size=config.dataset_split.parameters.get(
+                    "validation_min_size", 330
+                ),
+                validation_max_size=config.dataset_split.parameters.get(
+                    "validation_max_size", 400
+                ),
+                test_min_size=config.dataset_split.parameters.get(
+                    "test_min_size", 410
+                ),
+            )
+        elif config.dataset_split.strategy == "time_series_size":
             development_dataset, test_dataset = split_dataset_by_future_groups(
                 dataset,
                 strata,
@@ -493,7 +522,9 @@ def _run_size_cross_validation(
     development_strata = [
         sample_sizes[sample.sample_id] for sample in development_dataset.samples
     ]
-    if config.dataset_split.strategy == "stratified_kfold":
+    if size_band_folds is not None:
+        folds = size_band_folds
+    elif config.dataset_split.strategy == "stratified_kfold":
         folds = split_dataset_stratified_kfold(
             development_dataset,
             development_strata,
@@ -522,11 +553,15 @@ def _run_size_cross_validation(
             "train_test_order": (
                 "development_sizes_strictly_below_final_test_sizes"
                 if config.dataset_split.strategy == "time_series_size"
+                else "fixed_train_validation_test_size_bands"
+                if config.dataset_split.strategy == "fixed_size_bands"
                 else "stratified_random_folds"
             ),
             "final_test_strategy": (
                 "latest_ordered_groups"
                 if config.dataset_split.strategy == "time_series_size"
+                else "fixed_size_band"
+                if config.dataset_split.strategy == "fixed_size_bands"
                 else "stratified_random_holdout"
             ),
             "n_splits": n_splits,
@@ -534,7 +569,9 @@ def _run_size_cross_validation(
             "holdout_random_state": config.dataset_split.random_state,
             "random_state": (
                 config.dataset_split.random_state
-                if config.dataset_split.strategy == "stratified_kfold"
+                if config.dataset_split.strategy in {
+                    "stratified_kfold", "fixed_size_bands"
+                }
                 else None
             ),
             "total_sample_count": dataset.num_samples,
@@ -546,6 +583,24 @@ def _run_size_cross_validation(
             "test_size_distribution": _size_distribution(test_dataset, sample_sizes),
             "test_subgraph_ids": test_dataset.subgraph_ids,
             "development_subgraph_ids": development_dataset.subgraph_ids,
+            "size_bands": (
+                {
+                    "train_max_size": config.dataset_split.parameters.get(
+                        "train_max_size", 320
+                    ),
+                    "validation_min_size": config.dataset_split.parameters.get(
+                        "validation_min_size", 330
+                    ),
+                    "validation_max_size": config.dataset_split.parameters.get(
+                        "validation_max_size", 400
+                    ),
+                    "test_min_size": config.dataset_split.parameters.get(
+                        "test_min_size", 410
+                    ),
+                }
+                if config.dataset_split.strategy == "fixed_size_bands"
+                else None
+            ),
             "folds": [],
         }
         for fold_index, (train_dataset, fold_validation_dataset) in enumerate(
@@ -564,6 +619,10 @@ def _run_size_cross_validation(
                     "fold": fold_index,
                     "train_sample_count": train_dataset.num_samples,
                     "validation_sample_count": fold_validation_dataset.num_samples,
+                    "train_subgraph_ids": train_dataset.subgraph_ids,
+                    "validation_subgraph_ids": (
+                        fold_validation_dataset.subgraph_ids
+                    ),
                     "train_size_distribution": _size_distribution(
                         train_dataset, sample_sizes
                     ),
@@ -577,6 +636,24 @@ def _run_size_cross_validation(
         ]
         if config.dataset_split.strategy == "stratified_kfold":
             expected_evaluation_ids = expected_ids
+        elif config.dataset_split.strategy == "fixed_size_bands":
+            validation_min = config.dataset_split.parameters.get(
+                "validation_min_size", 330
+            )
+            validation_max = config.dataset_split.parameters.get(
+                "validation_max_size", 400
+            )
+            expected_evaluation_ids = [
+                str(sample.subgraph_id)
+                for sample in development_dataset.samples
+                if validation_min
+                <= sample_sizes[sample.sample_id]
+                <= validation_max
+            ]
+            if len(validation_seen) != len(set(validation_seen)):
+                raise RuntimeError(
+                    "Fixed-band validation folds repeat samples."
+                )
         else:
             tested_sizes = {
                 int(size)
@@ -856,14 +933,24 @@ def _run_size_cross_validation(
                 split="test",
             )
 
-    # Test metrics above are from the model trained only on development data.
-    # The deployment artifact then uses every labeled sample available.
-    with track_stage("deployment_model_training_on_all_data"):
-        deployment_model = model_factory(config.model)
-        deployment_model = TrainingPipeline(
-            dataset=dataset,
-            model=deployment_model,
-        ).run()
+    # Preserve the exact model used for the isolated test in the fixed-band
+    # workflow. Other strategies retain their existing post-test full-data fit.
+    if config.dataset_split.strategy == "fixed_size_bands":
+        deployment_model = final_model
+        deployment_training_count = development_dataset.num_samples
+        deployment_role = "final_test_model_trained_on_train_and_validation_bands"
+        model_stage_name = "final_test_model_persistence"
+    else:
+        deployment_training_count = dataset.num_samples
+        deployment_role = "deployment_model_refit_after_test_evaluation"
+        model_stage_name = "deployment_model_training_on_all_data"
+    with track_stage(model_stage_name):
+        if config.dataset_split.strategy != "fixed_size_bands":
+            deployment_model = model_factory(config.model)
+            deployment_model = TrainingPipeline(
+                dataset=dataset,
+                model=deployment_model,
+            ).run()
         if model_serializer is not None:
             model_text = model_serializer(deployment_model)
             experiment.artifact_store.save_text(
@@ -878,10 +965,10 @@ def _run_size_cross_validation(
                 artifact_name("model_manifest.json"),
                 {
                     "model_format": "lightgbm_booster_text",
-                    "model_role": "deployment_refit_after_test_evaluation",
+                    "model_role": deployment_role,
                     "objective": config.features.objective_name,
                     "feature_names_in_order": dataset.feature_names,
-                    "training_sample_count": dataset.num_samples,
+                    "training_sample_count": deployment_training_count,
                     "target": "tds",
                 },
             )
@@ -1002,6 +1089,7 @@ def run_experiment(
         "random",
         "stratified_kfold",
         "time_series_size",
+        "fixed_size_bands",
     }:
         raise ValueError(
             f"Unknown dataset split strategy: {config.dataset_split.strategy!r}"
@@ -1310,6 +1398,7 @@ def run_experiment(
                 if split_config.strategy in {
                     "stratified_kfold",
                     "time_series_size",
+                    "fixed_size_bands",
                 }:
                     _run_size_cross_validation(
                         experiment=experiment,

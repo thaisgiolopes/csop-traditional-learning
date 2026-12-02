@@ -724,6 +724,20 @@ python -m experiments.run_csop_experiments run --graph amazon \
   --split-strategy time_series_size --folds 5
 ```
 
+Use fixed size bands with five nonrepeating, stratified validation folds:
+
+```bash
+python -m experiments.run_csop_experiments run --graph amazon \
+  --all-sizes --samples 100 --seed 42 \
+  --split-strategy fixed_size_bands --folds 5
+```
+
+This keeps sizes 10-320 for training and 330-400 for validation, partitioning
+each validation size across the five folds so every validation sample is used
+once. After validation, the configured model is refit on sizes 10-400 and
+evaluated once on the isolated 410-500 test band. Hyperparameter values come
+from the run configuration; this split strategy does not search them.
+
 Measure transfer to an unseen input graph with a source-only model:
 
 ```bash
