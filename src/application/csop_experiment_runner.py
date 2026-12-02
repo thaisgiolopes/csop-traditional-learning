@@ -6,9 +6,11 @@ from dataclasses import replace
 import csv
 from hashlib import sha256
 from io import StringIO
+from itertools import product
 import json
 import math
 from pathlib import Path
+import random
 from statistics import fmean, pstdev
 import traceback
 from typing import Any
@@ -461,6 +463,72 @@ def _size_distribution(
     return dict(sorted(counts.items(), key=lambda item: int(item[0])))
 
 
+def _hyperparameter_candidates(
+    model_config: ModelConfig,
+    *,
+    n_trials: int,
+    random_state: int | None,
+) -> list[ModelConfig]:
+    """Sample reproducible LightGBM candidates around configured values."""
+    base = dict(model_config.hyperparameters)
+    n_estimators = int(base.get("n_estimators", 100))
+    learning_rate = float(base.get("learning_rate", 0.05))
+    num_leaves = int(base.get("num_leaves", 31))
+    min_child_samples = int(base.get("min_child_samples", 20))
+    neighborhoods = {
+        "n_estimators": sorted(
+            {
+                max(1, n_estimators // 2),
+                n_estimators,
+                n_estimators * 2,
+            }
+        ),
+        "learning_rate": sorted(
+            {
+                max(0.001, learning_rate / 2),
+                learning_rate,
+                min(1.0, learning_rate * 2),
+            }
+        ),
+        "num_leaves": sorted(
+            {
+                max(2, num_leaves // 2),
+                num_leaves,
+                num_leaves * 2,
+            }
+        ),
+        "min_child_samples": sorted(
+            {
+                max(1, min_child_samples // 2),
+                min_child_samples,
+                min_child_samples * 2,
+            }
+        ),
+    }
+    parameter_names = tuple(neighborhoods)
+    combinations = []
+    for values in product(*(neighborhoods[name] for name in parameter_names)):
+        parameters = base.copy()
+        parameters.update(dict(zip(parameter_names, values, strict=True)))
+        combinations.append(parameters)
+
+    base_candidate = base.copy()
+    chosen = [base_candidate]
+    remaining = [
+        candidate for candidate in combinations if candidate != base_candidate
+    ]
+    rng = random.Random(random_state)
+    rng.shuffle(remaining)
+    chosen.extend(remaining[: n_trials - 1])
+    return [
+        ModelConfig(
+            model_type=model_config.model_type,
+            hyperparameters=parameters,
+        )
+        for parameters in chosen
+    ]
+
+
 def _run_size_cross_validation(
     *,
     experiment: ExperimentManager,
@@ -542,6 +610,20 @@ def _run_size_cross_validation(
             f"Unsupported size-generalization strategy: "
             f"{config.dataset_split.strategy!r}."
         )
+    tuning_enabled = config.dataset_split.strategy == "fixed_size_bands"
+    tuning_trials = config.dataset_split.parameters.get("tuning_trials", 20)
+    candidate_models = (
+        _hyperparameter_candidates(
+            config.model,
+            n_trials=tuning_trials,
+            random_state=config.dataset_split.random_state,
+        )
+        if tuning_enabled
+        else [config.model]
+    )
+    tuning_results = []
+    selected_model_config = config.model
+    selected_fold_stage_ids: list[str] = []
     fold_records = []
     out_of_fold_predictions: list[PredictionResult] = []
     validation_seen: list[str] = []
@@ -677,59 +759,114 @@ def _run_size_cross_validation(
             split_metadata,
         )
 
-    for fold_index, (train_dataset, fold_validation_dataset) in enumerate(
-        folds, start=1
-    ):
-        with track_stage(f"fold_{fold_index}_model_training"):
-            fold_model = model_factory(config.model)
-            fold_model = TrainingPipeline(
-                dataset=train_dataset,
-                model=fold_model,
-            ).run()
-
-        with track_stage(f"fold_{fold_index}_evaluation") as stage:
-            result = PredictionPipeline(
-                model=fold_model,
-                dataset=fold_validation_dataset,
-                predictor=Predictor(fold_model),
-                evaluator=Evaluator(),
-            ).run()
-            values = _metric_values(result.evaluation)
-            out_of_fold_predictions.extend(result.predictions)
-            train_metrics = _metric_values(
-                Evaluator().evaluate(
-                    train_dataset.y,
-                    fold_model.predict(train_dataset.X),
-                )
+    best_selection_key = (float("inf"), float("inf"), float("inf"))
+    for candidate_index, candidate_config in enumerate(candidate_models, start=1):
+        candidate_fold_records = []
+        candidate_fold_stage_ids = []
+        candidate_predictions: list[PredictionResult] = []
+        for fold_index, (train_dataset, fold_validation_dataset) in enumerate(
+            folds, start=1
+        ):
+            prefix = (
+                f"tuning_trial_{candidate_index:02d}_fold_{fold_index}"
+                if tuning_enabled
+                else f"fold_{fold_index}"
             )
-            record = {
-                "fold": fold_index,
-                "train": {
-                    "num_samples": train_dataset.num_samples,
-                    "metrics": train_metrics,
-                },
-                "validation": {
-                    "num_samples": fold_validation_dataset.num_samples,
-                    "metrics": values,
-                },
-            }
-            fold_records.append(record)
-        for metric_name, metric_value in values.items():
-            if metric_value is not None:
-                experiment.register_metric(
-                    metric_name,
-                    metric_value,
-                    stage_id=stage.stage_id,
-                    split=f"fold_{fold_index}_validation",
+            with track_stage(f"{prefix}_model_training"):
+                fold_model = model_factory(candidate_config)
+                fold_model = TrainingPipeline(
+                    dataset=train_dataset,
+                    model=fold_model,
+                ).run()
+
+            with track_stage(f"{prefix}_evaluation") as stage:
+                result = PredictionPipeline(
+                    model=fold_model,
+                    dataset=fold_validation_dataset,
+                    predictor=Predictor(fold_model),
+                    evaluator=Evaluator(),
+                ).run()
+                values = _metric_values(result.evaluation)
+                candidate_predictions.extend(result.predictions)
+                train_metrics = _metric_values(
+                    Evaluator().evaluate(
+                        train_dataset.y,
+                        fold_model.predict(train_dataset.X),
+                    )
                 )
-        for metric_name, metric_value in train_metrics.items():
-            if metric_value is not None:
-                experiment.register_metric(
-                    metric_name,
-                    metric_value,
-                    stage_id=stage.stage_id,
-                    split=f"fold_{fold_index}_train",
+                candidate_fold_records.append(
+                    {
+                        "fold": fold_index,
+                        "train": {
+                            "num_samples": train_dataset.num_samples,
+                            "metrics": train_metrics,
+                        },
+                        "validation": {
+                            "num_samples": fold_validation_dataset.num_samples,
+                            "metrics": values,
+                        },
+                    }
                 )
+                candidate_fold_stage_ids.append(stage.stage_id)
+
+        fold_rmse = [
+            record["validation"]["metrics"]["rmse"]
+            for record in candidate_fold_records
+            if record["validation"]["metrics"]["rmse"] is not None
+        ]
+        mean_rmse = fmean(fold_rmse) if fold_rmse else None
+        std_rmse = pstdev(fold_rmse) if fold_rmse else None
+        if tuning_enabled:
+            tuning_results.append(
+                {
+                    "candidate": candidate_index,
+                    "hyperparameters": candidate_config.hyperparameters,
+                    "fold_rmse": fold_rmse,
+                    "mean_rmse": mean_rmse,
+                    "std_rmse": std_rmse,
+                }
+            )
+        selection_key = (
+            mean_rmse if mean_rmse is not None else float("inf"),
+            std_rmse if std_rmse is not None else float("inf"),
+            candidate_index,
+        )
+        if selection_key < best_selection_key:
+            best_selection_key = selection_key
+            selected_model_config = candidate_config
+            fold_records = candidate_fold_records
+            selected_fold_stage_ids = candidate_fold_stage_ids
+            out_of_fold_predictions = candidate_predictions
+
+    for fold_index, (record, stage_id) in enumerate(
+        zip(fold_records, selected_fold_stage_ids, strict=True), start=1
+    ):
+        for split_name in ("validation", "train"):
+            for metric_name, metric_value in record[split_name]["metrics"].items():
+                if metric_value is not None:
+                    experiment.register_metric(
+                        metric_name,
+                        metric_value,
+                        stage_id=stage_id,
+                        split=f"fold_{fold_index}_{split_name}",
+                    )
+
+    if tuning_enabled:
+        with track_stage("hyperparameter_selection"):
+            _save_json(
+                experiment,
+                "evaluation",
+                artifact_name("tuning_results.json"),
+                {
+                    "selection_metric": "mean_validation_rmse",
+                    "tie_breaker": "lower_standard_deviation_then_candidate_order",
+                    "random_state": config.dataset_split.random_state,
+                    "requested_trials": tuning_trials,
+                    "evaluated_trials": len(tuning_results),
+                    "best_hyperparameters": selected_model_config.hyperparameters,
+                    "candidates": tuning_results,
+                },
+            )
 
     metric_names = ("mae", "rmse", "r2")
     values_by_metric = {
@@ -783,7 +920,7 @@ def _run_size_cross_validation(
     # Train the evaluation model on development observations only; the
     # external test set remains untouched until its final evaluation.
     with track_stage("final_model_training_on_development_data"):
-        final_model = model_factory(config.model)
+        final_model = model_factory(selected_model_config)
         final_model = TrainingPipeline(
             dataset=development_dataset, model=final_model
         ).run()
@@ -880,7 +1017,22 @@ def _run_size_cross_validation(
                     "num_samples": test_result.evaluation.num_samples,
                     "metrics": test_metrics,
                 },
-                "final_model": "deployment_model_refit_on_all_data_after_test",
+                "tuning": (
+                    {
+                        "selection_metric": "mean_validation_rmse",
+                        "n_candidates": len(tuning_results),
+                        "best_hyperparameters": (
+                            selected_model_config.hyperparameters
+                        ),
+                    }
+                    if tuning_enabled
+                    else None
+                ),
+                "final_model": (
+                    "trained_on_train_and_validation_bands_before_final_test"
+                    if tuning_enabled
+                    else "deployment_model_refit_on_all_data_after_test"
+                ),
             },
         )
         for prediction in development_predictions:
@@ -968,6 +1120,7 @@ def _run_size_cross_validation(
                     "model_role": deployment_role,
                     "objective": config.features.objective_name,
                     "feature_names_in_order": dataset.feature_names,
+                    "hyperparameters": selected_model_config.hyperparameters,
                     "training_sample_count": deployment_training_count,
                     "target": "tds",
                 },

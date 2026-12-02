@@ -94,6 +94,15 @@ def _add_run_arguments(
             help="Number of folds used for evaluation (default: 5).",
         )
         parser.add_argument(
+            "--tuning-trials",
+            type=int,
+            default=20,
+            help=(
+                "Number of hyperparameter candidates tested around the "
+                "configured values with fixed_size_bands (default: 20)."
+            ),
+        )
+        parser.add_argument(
             "--test-ratio",
             type=float,
             default=0.2,
@@ -234,6 +243,7 @@ def _build_configs(
     test_ratio: float = 0.2,
     validation_size: float = 0.25,
     split_strategy: str = "stratified_kfold",
+    tuning_trials: int = 20,
 ) -> list[ExperimentConfig]:
     if not 0 <= seed <= 2**32 - 1:
         raise ValueError("--seed must be between 0 and 4294967295.")
@@ -243,6 +253,8 @@ def _build_configs(
         )
     if folds < 2:
         raise ValueError("--folds must be at least 2.")
+    if tuning_trials < 2:
+        raise ValueError("--tuning-trials must be at least 2.")
     if split_strategy in {"stratified_kfold", "fixed_size_bands"} and samples < folds:
         raise ValueError(
             "--samples must be at least --folds so every size is represented "
@@ -284,6 +296,7 @@ def _build_configs(
         node_features=node_features,
         node_scope=node_scope,
         n_splits=folds,
+        tuning_trials=tuning_trials,
         test_ratio=(None if split_strategy == "fixed_size_bands" else test_ratio),
         validation_size=(
             None if split_strategy != "random" else validation_size

@@ -226,6 +226,15 @@ class DatasetSplitConfig:
                 raise TypeError("fixed_size_bands n_splits must be an integer.")
             if n_splits < 2:
                 raise ValueError("fixed_size_bands n_splits must be at least 2.")
+            tuning_trials = self.parameters.get("tuning_trials", 20)
+            if isinstance(tuning_trials, bool) or not isinstance(
+                tuning_trials, int
+            ):
+                raise TypeError("fixed_size_bands tuning_trials must be an integer.")
+            if tuning_trials < 2:
+                raise ValueError(
+                    "fixed_size_bands tuning_trials must be at least 2."
+                )
             boundaries = {
                 "train_max_size": self.parameters.get("train_max_size", 320),
                 "validation_min_size": self.parameters.get(

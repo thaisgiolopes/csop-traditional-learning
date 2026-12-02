@@ -71,6 +71,7 @@ def build_csop_configs(
     node_features: Iterable[str] = ("degree",),
     node_scope: str = "local",
     n_splits: int = 5,
+    tuning_trials: int = 20,
     test_ratio: float = 0.2,
     validation_size: float = 0.25,
     split_strategy: str = "stratified_kfold",
@@ -103,6 +104,12 @@ def build_csop_configs(
         or max_attempts <= 0
     ):
         raise ValueError("max_attempts must be a positive integer.")
+    if (
+        isinstance(tuning_trials, bool)
+        or not isinstance(tuning_trials, int)
+        or tuning_trials < 2
+    ):
+        raise ValueError("tuning_trials must be an integer of at least 2.")
 
     configured_output = dict(
         output_paths
@@ -184,12 +191,20 @@ def build_csop_configs(
                         random_state=(
                             seed
                             if split_strategy in {
-                                "random", "stratified_kfold", "time_series_size"
+                                "random",
+                                "stratified_kfold",
+                                "time_series_size",
+                                "fixed_size_bands",
                             }
                             else None
                         ),
                         parameters={
                             "n_splits": n_splits,
+                            **(
+                                {"tuning_trials": tuning_trials}
+                                if split_strategy == "fixed_size_bands"
+                                else {}
+                            ),
                             **(
                                 {
                                     "train_max_size": 320,
