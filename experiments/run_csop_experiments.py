@@ -103,6 +103,14 @@ def _add_run_arguments(
             ),
         )
         parser.add_argument(
+            "--no-tuning",
+            action="store_true",
+            help=(
+                "Disable hyperparameter search with fixed_size_bands and "
+                "use the configured model values directly."
+            ),
+        )
+        parser.add_argument(
             "--test-ratio",
             type=float,
             default=0.2,
@@ -244,6 +252,7 @@ def _build_configs(
     validation_size: float = 0.25,
     split_strategy: str = "stratified_kfold",
     tuning_trials: int = 20,
+    tune_hyperparameters: bool = True,
 ) -> list[ExperimentConfig]:
     if not 0 <= seed <= 2**32 - 1:
         raise ValueError("--seed must be between 0 and 4294967295.")
@@ -297,6 +306,7 @@ def _build_configs(
         node_scope=node_scope,
         n_splits=folds,
         tuning_trials=tuning_trials,
+        tune_hyperparameters=tune_hyperparameters,
         test_ratio=(None if split_strategy == "fixed_size_bands" else test_ratio),
         validation_size=(
             None if split_strategy != "random" else validation_size
@@ -552,6 +562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             test_ratio=args.test_ratio,
             validation_size=args.validation_size,
             split_strategy=args.split_strategy,
+            tune_hyperparameters=not args.no_tuning,
         )
 
         validated = []

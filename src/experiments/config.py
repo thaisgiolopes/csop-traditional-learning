@@ -235,6 +235,13 @@ class DatasetSplitConfig:
                 raise ValueError(
                     "fixed_size_bands tuning_trials must be at least 2."
                 )
+            tune_hyperparameters = self.parameters.get(
+                "tune_hyperparameters", True
+            )
+            if not isinstance(tune_hyperparameters, bool):
+                raise TypeError(
+                    "fixed_size_bands tune_hyperparameters must be a boolean."
+                )
             boundaries = {
                 "train_max_size": self.parameters.get("train_max_size", 320),
                 "validation_min_size": self.parameters.get(

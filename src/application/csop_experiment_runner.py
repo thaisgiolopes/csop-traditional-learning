@@ -610,7 +610,10 @@ def _run_size_cross_validation(
             f"Unsupported size-generalization strategy: "
             f"{config.dataset_split.strategy!r}."
         )
-    tuning_enabled = config.dataset_split.strategy == "fixed_size_bands"
+    tuning_enabled = (
+        config.dataset_split.strategy == "fixed_size_bands"
+        and config.dataset_split.parameters.get("tune_hyperparameters", True)
+    )
     tuning_trials = config.dataset_split.parameters.get("tuning_trials", 20)
     candidate_models = (
         _hyperparameter_candidates(
@@ -1030,7 +1033,7 @@ def _run_size_cross_validation(
                 ),
                 "final_model": (
                     "trained_on_train_and_validation_bands_before_final_test"
-                    if tuning_enabled
+                    if config.dataset_split.strategy == "fixed_size_bands"
                     else "deployment_model_refit_on_all_data_after_test"
                 ),
             },

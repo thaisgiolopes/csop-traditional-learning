@@ -732,6 +732,9 @@ python -m experiments.run_csop_experiments run --graph amazon \
   --split-strategy fixed_size_bands --folds 5 --tuning-trials 20
 ```
 
+Run the same split without searching, using the supplied model values directly,
+by adding `--no-tuning`.
+
 This keeps sizes 10-320 for training and 330-400 for validation, partitioning
 each validation size across the five folds so every validation sample is used
 once. The runner evaluates reproducible hyperparameter candidates around the
