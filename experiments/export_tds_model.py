@@ -1,9 +1,8 @@
-"""Tune a LightGBM TDS regressor and export a validated ONNX package.
+"""Train a LightGBM TDS regressor and export a validated ONNX package.
 
-This focused model-building command reuses candidate samples from an existing
-experiment run. It reserves the largest candidate sizes for a final temporal
-test, tunes only on forward folds from smaller sizes, evaluates once, then
-refits on all labeled samples for deployment.
+This focused model-building command reuses candidate samples and split metadata
+from an existing experiment run. It supports temporal and fixed-size-band
+splits, and can either tune hyperparameters or use the fixed baseline settings.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ from collections.abc import Sequence
 import json
 import math
 from pathlib import Path
-import random
 import shutil
 from statistics import fmean, pstdev
 import zipfile
@@ -27,6 +25,7 @@ import pandas as pd
 from onnxmltools.convert.common.data_types import FloatTensorType
 from scipy.stats import spearmanr
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GridSearchCV
 
 from src.dataset.dataset import Dataset
 from src.dataset.sample import Sample
@@ -60,7 +59,7 @@ BASELINE_PARAMETERS = {
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train and export a temporal-validation TDS ONNX model."
+        description="Train and export a TDS ONNX model from an experiment run."
     )
     parser.add_argument(
         "--experiment-root",
@@ -74,10 +73,14 @@ def _parser() -> argparse.ArgumentParser:
         default=Path("models/tds-amazon-onnx"),
         help="Directory for model, metrics, manifest, and shareable ZIP.",
     )
-    parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--test-ratio", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-tuning",
+        action="store_true",
+        help="Use BASELINE_PARAMETERS directly, without searching hyperparameters.",
+    )
     return parser
 
 
@@ -95,7 +98,6 @@ def _load_dataset(experiment_root: Path) -> tuple[Dataset, list[int]]:
         "graph_id",
         "subgraph_id",
         "sample_id",
-        "subgraph_size",
         "degree_mean",
         "degree_max",
         "degree_min",
@@ -103,6 +105,8 @@ def _load_dataset(experiment_root: Path) -> tuple[Dataset, list[int]]:
         "target",
     }
     missing = required - set(table.columns)
+    if not {"num_vertices", "subgraph_size"}.intersection(table.columns):
+        missing.add("num_vertices or subgraph_size")
     if missing:
         raise ValueError(f"Training CSV is missing columns: {sorted(missing)!r}.")
 
@@ -122,7 +126,9 @@ def _load_dataset(experiment_root: Path) -> tuple[Dataset, list[int]]:
                 f"No stored subgraph structure was found for {sample_id}."
             )
         structure = json.loads(structure_path.read_text(encoding="utf-8"))
-        num_vertices = int(row.subgraph_size)
+        num_vertices = int(
+            getattr(row, "num_vertices", getattr(row, "subgraph_size", None))
+        )
         num_edges = len(structure["edges"])
         features = {
             "num_vertices": num_vertices,
@@ -152,33 +158,14 @@ def _load_dataset(experiment_root: Path) -> tuple[Dataset, list[int]]:
     return dataset, groups
 
 
-def _random_parameter_sets(trials: int, seed: int) -> list[dict[str, int | float]]:
-    if trials < 1:
-        raise ValueError("trials must be positive.")
-    rng = random.Random(seed)
-    candidates = [BASELINE_PARAMETERS.copy()]
-    seen = {json.dumps(BASELINE_PARAMETERS, sort_keys=True)}
-    choices = {
-        "n_estimators": (120, 200, 350, 500, 700),
-        "learning_rate": (0.02, 0.035, 0.05, 0.075, 0.1),
-        "num_leaves": (7, 11, 15, 23, 31),
-        "min_child_samples": (5, 10, 20, 30, 45),
-        "max_depth": (3, 4, 5, 7, -1),
-        "reg_alpha": (0.0, 0.05, 0.2, 0.8, 2.0),
-        "reg_lambda": (0.0, 0.1, 1.0, 3.0, 8.0),
-        "subsample": (0.75, 0.85, 1.0),
-        "colsample_bytree": (0.7, 0.85, 1.0),
+def _parameter_grid() -> dict[str, list[int | float]]:
+    """Return the fixed, compact grid searched by scikit-learn."""
+    return {
+        "n_estimators": [100, 200, 350, 500],
+        "learning_rate": [0.035, 0.05, 0.075],
+        "num_leaves": [11, 15, 23, 31],
+        "min_child_samples": [10, 20, 30],
     }
-    while len(candidates) < trials + 1:
-        candidate: dict[str, int | float] = {
-            key: rng.choice(values) for key, values in choices.items()
-        }
-        candidate["subsample_freq"] = 1
-        key = json.dumps(candidate, sort_keys=True)
-        if key not in seen:
-            seen.add(key)
-            candidates.append(candidate)
-    return candidates
 
 
 def _metrics(y_true: Sequence[float], y_pred: Sequence[float]) -> dict[str, float]:
@@ -211,15 +198,26 @@ def _cv_score(
 ) -> tuple[float, dict[str, dict[str, list[float]]]]:
     folds = split_dataset_by_ordered_groups(dataset, groups, n_splits=n_splits)
     index_by_id = _index_by_id(dataset)
+    indexed_folds = [
+        (
+            [index_by_id[sample.sample_id] for sample in train_part.samples],
+            [index_by_id[sample.sample_id] for sample in validation_part.samples],
+        )
+        for train_part, validation_part in folds
+    ]
+    return _cv_score_by_indices(dataset, indexed_folds, parameters)
+
+
+def _cv_score_by_indices(
+    dataset: Dataset,
+    folds: list[tuple[list[int], list[int]]],
+    parameters: dict[str, int | float],
+) -> tuple[float, dict[str, dict[str, list[float]]]]:
     scores = {
         split: {metric: [] for metric in ("mae", "rmse", "r2")}
         for split in ("train", "validation")
     }
-    for train_part, validation_part in folds:
-        train_indices = [index_by_id[sample.sample_id] for sample in train_part.samples]
-        validation_indices = [
-            index_by_id[sample.sample_id] for sample in validation_part.samples
-        ]
+    for train_indices, validation_indices in folds:
         model = lgb.LGBMRegressor(
             **parameters,
             objective="regression",
@@ -295,10 +293,12 @@ def _save_model_package(
         [sample.features for sample in test_samples[: min(test_count, 1000)]],
         columns=FEATURE_NAMES,
     )
-    native_predictions = model.predict(parity_features)
+    parity_matrix = parity_features.to_numpy(dtype=np.float32)
+    # Compare both runtimes on the exact float32 tensor accepted by ONNX.
+    native_predictions = model.predict(parity_matrix)
     onnx_predictions = session.run(
         [output_name],
-        {input_name: parity_features.to_numpy(dtype=np.float32)},
+        {input_name: parity_matrix},
     )[0].reshape(-1)
     absolute_errors = np.abs(native_predictions - onnx_predictions)
     max_error = float(np.max(absolute_errors)) if len(absolute_errors) else 0.0
@@ -334,11 +334,16 @@ def _save_model_package(
             "source_dataset": str(
                 (experiment_root / "datasets" / "dataset.csv").resolve()
             ),
-        "training_sample_count": str(dataset.num_samples),
+            "training_sample_count": str(
+                metrics.get("final_fit_sample_count", dataset.num_samples)
+            ),
             "final_test_sample_count": test_count,
-            "final_test_grouping": "largest ordered subgraph sizes",
+            "final_test_grouping": metrics.get(
+                "final_test_grouping", "largest ordered subgraph sizes"
+            ),
             "fit_after_test_evaluation": True,
         },
+        "tuning_enabled": metrics["model_selection"]["tuning_enabled"],
         "selected_hyperparameters": parameters,
         "metrics": metrics["summary"],
         "onnx_parity": {
@@ -402,34 +407,183 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--test-ratio must be between 0 and 1.")
 
     dataset, groups = _load_dataset(args.experiment_root)
-    development, test = split_dataset_by_future_groups(
-        dataset,
-        groups,
-        test_size=args.test_ratio,
-        n_splits=args.folds,
-    )
     index_by_id = _index_by_id(dataset)
-    development_indices = [index_by_id[sample.sample_id] for sample in development.samples]
-    test_indices = [index_by_id[sample.sample_id] for sample in test.samples]
-    development_groups = [groups[index] for index in development_indices]
-    candidates = _random_parameter_sets(args.trials, args.seed)
-
-    scored = []
-    for trial_number, parameters in enumerate(candidates, start=1):
-        mean_mae, fold_metrics = _cv_score(
+    split_metadata_path = args.experiment_root / "datasets" / "split_metadata.json"
+    split_metadata = (
+        json.loads(split_metadata_path.read_text(encoding="utf-8"))
+        if split_metadata_path.is_file()
+        else {}
+    )
+    fixed_bands = split_metadata.get("strategy") == "fixed_size_bands"
+    if fixed_bands:
+        index_by_subgraph_id = {
+            sample.subgraph_id: index for index, sample in enumerate(dataset.samples)
+        }
+        development_indices = [
+            index_by_subgraph_id[subgraph_id]
+            for subgraph_id in split_metadata["development_subgraph_ids"]
+        ]
+        test_indices = [
+            index_by_subgraph_id[subgraph_id]
+            for subgraph_id in split_metadata["test_subgraph_ids"]
+        ]
+        indexed_folds = [
+            (
+                [index_by_subgraph_id[item] for item in fold["train_subgraph_ids"]],
+                [
+                    index_by_subgraph_id[item]
+                    for item in fold["validation_subgraph_ids"]
+                ],
+            )
+            for fold in split_metadata["folds"]
+        ]
+        development_index_by_subgraph_id = {
+            dataset.samples[index].subgraph_id: development_index
+            for development_index, index in enumerate(development_indices)
+        }
+        indexed_folds = [
+            (
+                [
+                    development_index_by_subgraph_id[
+                        dataset.samples[index].subgraph_id
+                    ]
+                    for index in train_indices
+                ],
+                [
+                    development_index_by_subgraph_id[
+                        dataset.samples[index].subgraph_id
+                    ]
+                    for index in validation_indices
+                ],
+            )
+            for train_indices, validation_indices in indexed_folds
+        ]
+        fold_count = len(indexed_folds)
+    else:
+        development, test = split_dataset_by_future_groups(
+            dataset,
+            groups,
+            test_size=args.test_ratio,
+            n_splits=args.folds,
+        )
+        development_indices = [
+            index_by_id[sample.sample_id] for sample in development.samples
+        ]
+        test_indices = [index_by_id[sample.sample_id] for sample in test.samples]
+        development_groups = [groups[index] for index in development_indices]
+        development_index_by_id = _index_by_id(development)
+        ordered_folds = split_dataset_by_ordered_groups(
             development,
             development_groups,
-            parameters,
-            args.folds,
+            n_splits=args.folds,
         )
-        scored.append((mean_mae, parameters, fold_metrics))
-        print(
-            f"trial {trial_number}/{len(candidates)} "
-            f"cv_mae={mean_mae:.6f} params={parameters}",
-            flush=True,
+        indexed_folds = [
+            (
+                [development_index_by_id[sample.sample_id] for sample in train.samples],
+                [
+                    development_index_by_id[sample.sample_id]
+                    for sample in validation.samples
+                ],
+            )
+            for train, validation in ordered_folds
+        ]
+        fold_count = args.folds
+    development_X = dataset.X.iloc[development_indices]
+    development_y = dataset.y[development_indices]
+    if args.no_tuning:
+        candidates = [BASELINE_PARAMETERS.copy()]
+        best_parameters = BASELINE_PARAMETERS.copy()
+        scored = []
+        mean_mae, best_fold_metrics = _cv_score_by_indices(
+            dataset, [
+                (
+                    [development_indices[index] for index in train],
+                    [development_indices[index] for index in validation],
+                )
+                for train, validation in indexed_folds
+            ], best_parameters
         )
-    scored.sort(key=lambda item: item[0])
-    _, best_parameters, best_fold_metrics = scored[0]
+        scored.append((mean_mae, best_parameters, best_fold_metrics))
+    else:
+        estimator = lgb.LGBMRegressor(
+            **BASELINE_PARAMETERS,
+            objective="regression",
+            random_state=args.seed,
+            n_jobs=1,
+            verbosity=-1,
+        )
+
+        def choose_best_index(cv_results: dict[str, object]) -> int:
+            means = cv_results["mean_test_score"]
+            deviations = cv_results["std_test_score"]
+            return min(
+                range(len(cv_results["params"])),
+                key=lambda index: (
+                    -means[index],
+                    deviations[index],
+                    index,
+                ),
+            )
+
+        search = GridSearchCV(
+            estimator=estimator,
+            param_grid=_parameter_grid(),
+            scoring="neg_mean_absolute_error",
+            cv=indexed_folds,
+            refit=choose_best_index,
+            n_jobs=1,
+            return_train_score=False,
+        )
+        search.fit(development_X, development_y)
+        candidates = [
+            {
+                **BASELINE_PARAMETERS,
+                **parameters,
+            }
+            for parameters in search.cv_results_["params"]
+        ]
+        scored = []
+        for candidate_index, parameters in enumerate(candidates):
+            fold_metrics = [
+                -float(
+                    search.cv_results_[
+                        f"split{fold_index}_test_score"
+                    ][candidate_index]
+                )
+                for fold_index in range(fold_count)
+            ]
+            scored.append(
+                (
+                    float(
+                        search.cv_results_["mean_test_score"][candidate_index]
+                        * -1
+                    ),
+                    parameters,
+                    {"validation_mae": fold_metrics},
+                )
+            )
+        scored.sort(
+            key=lambda item: (
+                item[0],
+                pstdev(item[2]["validation_mae"]),
+                candidates.index(item[1]),
+            )
+        )
+        best_parameters = {
+            **BASELINE_PARAMETERS,
+            **search.best_params_,
+        }
+        _, _, best_fold_metrics = _cv_score_by_indices(
+            dataset,
+            [
+                (
+                    [development_indices[index] for index in train],
+                    [development_indices[index] for index in validation],
+                )
+                for train, validation in indexed_folds
+            ],
+            best_parameters,
+        )
 
     baseline_model = lgb.LGBMRegressor(
         **BASELINE_PARAMETERS,
@@ -458,11 +612,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     test_predictions = evaluation_model.predict(dataset.X.iloc[test_indices])
     test_metrics = _metrics(dataset.y[test_indices], test_predictions)
-    test_ids = [test.samples[index].sample_id for index in range(test.num_samples)]
+    test_ids = [dataset.samples[index].sample_id for index in test_indices]
 
     report = {
         "model_selection": {
-            "objective": "mean forward-fold validation MAE",
+            "search_method": (
+                "fixed_baseline"
+                if args.no_tuning
+                else "sklearn.model_selection.GridSearchCV"
+            ),
+            "objective": (
+                "fixed baseline hyperparameters; experiment validation folds"
+                if args.no_tuning
+                else "mean validation MAE across experiment folds"
+            ),
+            "tuning_enabled": not args.no_tuning,
             "candidate_count": len(candidates),
             "selected_hyperparameters": best_parameters,
             "trials_ranked_by_validation_mae": [
@@ -485,7 +649,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         for metric in best_fold_metrics["validation"]
                     },
                 }
-                for index in range(args.folds)
+                for index in range(fold_count)
             ],
             "train": {
                 metric: {
@@ -505,15 +669,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         "test": {
             "num_samples": len(test_indices),
             "size_distribution": {
-                str(group): groups.count(group)
+            str(group): sum(groups[index] == group for index in test_indices)
                 for group in sorted(set(groups[index] for index in test_indices))
             },
             "metrics": test_metrics,
             "baseline_metrics_same_features": baseline_test_metrics,
         },
-        "final_model": "refit_on_all_labeled_samples_after_temporal_test",
+        "final_model": (
+            "baseline_refit_on_development_bands_after_fixed_size_test"
+            if args.no_tuning and fixed_bands
+            else "refit_on_development_bands_after_fixed_size_test"
+            if fixed_bands
+            else "baseline_refit_on_all_labeled_samples_after_temporal_test"
+            if args.no_tuning
+            else "refit_on_all_labeled_samples_after_temporal_test"
+        ),
     }
-    # Test scores above are sealed before the final all-data deployment fit.
+    # Keep the fixed-size test band out of the deployment fit; temporal mode
+    # retains its existing all-data refit behavior after evaluation.
     final_model = lgb.LGBMRegressor(
         **best_parameters,
         objective="regression",
@@ -521,7 +694,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_jobs=1,
         verbosity=-1,
     )
-    final_model.fit(dataset.X, dataset.y)
+    final_fit_indices = development_indices if fixed_bands else list(range(dataset.num_samples))
+    final_model.fit(
+        dataset.X.iloc[final_fit_indices], dataset.y[final_fit_indices]
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -543,6 +719,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "report": report,
     }
     metrics_bundle = {**report, **metadata}
+    metrics_bundle["final_fit_sample_count"] = len(final_fit_indices)
+    if fixed_bands:
+        metrics_bundle["final_test_grouping"] = "fixed size band from split metadata"
     onnx_path, max_error, mean_error = _save_model_package(
         args.output_dir,
         final_model,

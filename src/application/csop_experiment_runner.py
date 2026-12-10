@@ -10,12 +10,13 @@ from itertools import product
 import json
 import math
 from pathlib import Path
-import random
 from statistics import fmean, pstdev
 import traceback
 from typing import Any
 
 import networkx as nx
+from lightgbm import LGBMRegressor
+from sklearn.model_selection import GridSearchCV
 
 from src.dataset.builder import DatasetBuilder
 from src.dataset.dataset import Dataset
@@ -465,11 +466,8 @@ def _size_distribution(
 
 def _hyperparameter_candidates(
     model_config: ModelConfig,
-    *,
-    n_trials: int,
-    random_state: int | None,
 ) -> list[ModelConfig]:
-    """Sample reproducible LightGBM candidates around configured values."""
+    """Build the exhaustive four-parameter grid around configured values."""
     base = dict(model_config.hyperparameters)
     n_estimators = int(base.get("n_estimators", 100))
     learning_rate = float(base.get("learning_rate", 0.05))
@@ -512,20 +510,12 @@ def _hyperparameter_candidates(
         parameters.update(dict(zip(parameter_names, values, strict=True)))
         combinations.append(parameters)
 
-    base_candidate = base.copy()
-    chosen = [base_candidate]
-    remaining = [
-        candidate for candidate in combinations if candidate != base_candidate
-    ]
-    rng = random.Random(random_state)
-    rng.shuffle(remaining)
-    chosen.extend(remaining[: n_trials - 1])
     return [
         ModelConfig(
             model_type=model_config.model_type,
             hyperparameters=parameters,
         )
-        for parameters in chosen
+        for parameters in combinations
     ]
 
 
@@ -614,12 +604,9 @@ def _run_size_cross_validation(
         config.dataset_split.strategy == "fixed_size_bands"
         and config.dataset_split.parameters.get("tune_hyperparameters", True)
     )
-    tuning_trials = config.dataset_split.parameters.get("tuning_trials", 20)
     candidate_models = (
         _hyperparameter_candidates(
             config.model,
-            n_trials=tuning_trials,
-            random_state=config.dataset_split.random_state,
         )
         if tuning_enabled
         else [config.model]
@@ -762,84 +749,114 @@ def _run_size_cross_validation(
             split_metadata,
         )
 
-    best_selection_key = (float("inf"), float("inf"), float("inf"))
-    for candidate_index, candidate_config in enumerate(candidate_models, start=1):
-        candidate_fold_records = []
-        candidate_fold_stage_ids = []
-        candidate_predictions: list[PredictionResult] = []
-        for fold_index, (train_dataset, fold_validation_dataset) in enumerate(
-            folds, start=1
-        ):
-            prefix = (
-                f"tuning_trial_{candidate_index:02d}_fold_{fold_index}"
-                if tuning_enabled
-                else f"fold_{fold_index}"
+    if tuning_enabled:
+        development_index = {
+            sample.sample_id: index
+            for index, sample in enumerate(development_dataset.samples)
+        }
+        cv_indices = [
+            (
+                [development_index[sample.sample_id] for sample in train.samples],
+                [
+                    development_index[sample.sample_id]
+                    for sample in validation.samples
+                ],
             )
-            with track_stage(f"{prefix}_model_training"):
-                fold_model = model_factory(candidate_config)
-                fold_model = TrainingPipeline(
-                    dataset=train_dataset,
-                    model=fold_model,
-                ).run()
-
-            with track_stage(f"{prefix}_evaluation") as stage:
-                result = PredictionPipeline(
-                    model=fold_model,
-                    dataset=fold_validation_dataset,
-                    predictor=Predictor(fold_model),
-                    evaluator=Evaluator(),
-                ).run()
-                values = _metric_values(result.evaluation)
-                candidate_predictions.extend(result.predictions)
-                train_metrics = _metric_values(
-                    Evaluator().evaluate(
-                        train_dataset.y,
-                        fold_model.predict(train_dataset.X),
-                    )
-                )
-                candidate_fold_records.append(
-                    {
-                        "fold": fold_index,
-                        "train": {
-                            "num_samples": train_dataset.num_samples,
-                            "metrics": train_metrics,
-                        },
-                        "validation": {
-                            "num_samples": fold_validation_dataset.num_samples,
-                            "metrics": values,
-                        },
-                    }
-                )
-                candidate_fold_stage_ids.append(stage.stage_id)
-
-        fold_rmse = [
-            record["validation"]["metrics"]["rmse"]
-            for record in candidate_fold_records
-            if record["validation"]["metrics"]["rmse"] is not None
+            for train, validation in folds
         ]
-        mean_rmse = fmean(fold_rmse) if fold_rmse else None
-        std_rmse = pstdev(fold_rmse) if fold_rmse else None
-        if tuning_enabled:
+        grid = [
+            {name: [value] for name, value in candidate.hyperparameters.items()}
+            for candidate in candidate_models
+        ]
+
+        def choose_best_index(cv_results: dict[str, Any]) -> int:
+            return min(
+                range(len(cv_results["params"])),
+                key=lambda index: (
+                    -cv_results["mean_test_score"][index],
+                    cv_results["std_test_score"][index],
+                    index,
+                ),
+            )
+
+        search = GridSearchCV(
+            estimator=LGBMRegressor(**config.model.hyperparameters),
+            param_grid=grid,
+            scoring="neg_root_mean_squared_error",
+            cv=cv_indices,
+            refit=choose_best_index,
+            n_jobs=1,
+            return_train_score=False,
+        )
+        search.fit(development_dataset.X, development_dataset.y)
+        selected_model_config = ModelConfig(
+            model_type=config.model.model_type,
+            hyperparameters={
+                **config.model.hyperparameters,
+                **search.best_params_,
+            },
+        )
+        cv_results = search.cv_results_
+        for candidate_index, parameters in enumerate(cv_results["params"]):
+            fold_rmse = [
+                -float(cv_results[f"split{fold_index}_test_score"][candidate_index])
+                for fold_index in range(len(cv_indices))
+            ]
             tuning_results.append(
                 {
-                    "candidate": candidate_index,
-                    "hyperparameters": candidate_config.hyperparameters,
+                    "candidate": candidate_index + 1,
+                    "hyperparameters": {
+                        **config.model.hyperparameters,
+                        **parameters,
+                    },
                     "fold_rmse": fold_rmse,
-                    "mean_rmse": mean_rmse,
-                    "std_rmse": std_rmse,
+                    "mean_rmse": float(
+                        cv_results["mean_test_score"][candidate_index] * -1
+                    ),
+                    "std_rmse": float(cv_results["std_test_score"][candidate_index]),
                 }
             )
-        selection_key = (
-            mean_rmse if mean_rmse is not None else float("inf"),
-            std_rmse if std_rmse is not None else float("inf"),
-            candidate_index,
-        )
-        if selection_key < best_selection_key:
-            best_selection_key = selection_key
-            selected_model_config = candidate_config
-            fold_records = candidate_fold_records
-            selected_fold_stage_ids = candidate_fold_stage_ids
-            out_of_fold_predictions = candidate_predictions
+
+    for fold_index, (train_dataset, fold_validation_dataset) in enumerate(
+        folds, start=1
+    ):
+        prefix = f"fold_{fold_index}"
+        with track_stage(f"{prefix}_model_training"):
+            fold_model = model_factory(selected_model_config)
+            fold_model = TrainingPipeline(
+                dataset=train_dataset,
+                model=fold_model,
+            ).run()
+
+        with track_stage(f"{prefix}_evaluation") as stage:
+            result = PredictionPipeline(
+                model=fold_model,
+                dataset=fold_validation_dataset,
+                predictor=Predictor(fold_model),
+                evaluator=Evaluator(),
+            ).run()
+            values = _metric_values(result.evaluation)
+            out_of_fold_predictions.extend(result.predictions)
+            train_metrics = _metric_values(
+                Evaluator().evaluate(
+                    train_dataset.y,
+                    fold_model.predict(train_dataset.X),
+                )
+            )
+            fold_records.append(
+                {
+                    "fold": fold_index,
+                    "train": {
+                        "num_samples": train_dataset.num_samples,
+                        "metrics": train_metrics,
+                    },
+                    "validation": {
+                        "num_samples": fold_validation_dataset.num_samples,
+                        "metrics": values,
+                    },
+                }
+            )
+            selected_fold_stage_ids.append(stage.stage_id)
 
     for fold_index, (record, stage_id) in enumerate(
         zip(fold_records, selected_fold_stage_ids, strict=True), start=1
@@ -864,7 +881,8 @@ def _run_size_cross_validation(
                     "selection_metric": "mean_validation_rmse",
                     "tie_breaker": "lower_standard_deviation_then_candidate_order",
                     "random_state": config.dataset_split.random_state,
-                    "requested_trials": tuning_trials,
+                    "search_method": "sklearn.model_selection.GridSearchCV",
+                    "grid_size": len(candidate_models),
                     "evaluated_trials": len(tuning_results),
                     "best_hyperparameters": selected_model_config.hyperparameters,
                     "candidates": tuning_results,
@@ -1022,6 +1040,7 @@ def _run_size_cross_validation(
                 },
                 "tuning": (
                     {
+                        "search_method": "sklearn.model_selection.GridSearchCV",
                         "selection_metric": "mean_validation_rmse",
                         "n_candidates": len(tuning_results),
                         "best_hyperparameters": (

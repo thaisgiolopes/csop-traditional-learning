@@ -71,7 +71,6 @@ def build_csop_configs(
     node_features: Iterable[str] = ("degree",),
     node_scope: str = "local",
     n_splits: int = 5,
-    tuning_trials: int = 20,
     tune_hyperparameters: bool = True,
     test_ratio: float = 0.2,
     validation_size: float = 0.25,
@@ -105,12 +104,6 @@ def build_csop_configs(
         or max_attempts <= 0
     ):
         raise ValueError("max_attempts must be a positive integer.")
-    if (
-        isinstance(tuning_trials, bool)
-        or not isinstance(tuning_trials, int)
-        or tuning_trials < 2
-    ):
-        raise ValueError("tuning_trials must be an integer of at least 2.")
     if not isinstance(tune_hyperparameters, bool):
         raise TypeError("tune_hyperparameters must be a boolean.")
 
@@ -203,11 +196,6 @@ def build_csop_configs(
                         ),
                         parameters={
                             "n_splits": n_splits,
-                            **(
-                                {"tuning_trials": tuning_trials}
-                                if split_strategy == "fixed_size_bands"
-                                else {}
-                            ),
                             **(
                                 {"tune_hyperparameters": tune_hyperparameters}
                                 if split_strategy == "fixed_size_bands"

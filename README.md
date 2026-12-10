@@ -682,8 +682,14 @@ the largest size groups, then refits on all available labels before export:
 python -m experiments.export_tds_model \
   --experiment-root experiments/runs/EXP_20261111_307605b45817 \
   --output-dir models/tds-amazon-onnx \
-  --trials 30 --folds 5 --test-ratio 0.2 --seed 42
+  --folds 5 --test-ratio 0.2 --seed 42
 ```
+
+The TDS builder uses scikit-learn's `GridSearchCV` to evaluate all 144
+combinations in its fixed grid. The grid
+covers `n_estimators` (100, 200, 350, 500), `learning_rate` (0.035, 0.05,
+0.075), `num_leaves` (11, 15, 23, 31), and `min_child_samples` (10, 20, 30);
+other LightGBM settings stay at their baseline values.
 
 The output directory contains `model.onnx`, the native LightGBM model,
 `model_manifest.json`, and evaluation metrics. The sibling ZIP file is the
@@ -729,7 +735,7 @@ Use fixed size bands with five nonrepeating, stratified validation folds:
 ```bash
 python -m experiments.run_csop_experiments run --graph amazon \
   --all-sizes --samples 100 --seed 42 \
-  --split-strategy fixed_size_bands --folds 5 --tuning-trials 20
+  --split-strategy fixed_size_bands --folds 5
 ```
 
 Run the same split without searching, using the supplied model values directly,
@@ -737,8 +743,10 @@ by adding `--no-tuning`.
 
 This keeps sizes 10-320 for training and 330-400 for validation, partitioning
 each validation size across the five folds so every validation sample is used
-once. The runner evaluates reproducible hyperparameter candidates around the
-values supplied by the model flags, ranks candidates by mean validation RMSE
+once. The runner uses scikit-learn's `GridSearchCV` to evaluate all 81
+combinations of four parameters
+(`n_estimators`, `learning_rate`, `num_leaves`, and `min_child_samples`), using
+the configured values and their half/double neighbors, ranks candidates by mean validation RMSE
 (breaking ties by lower fold-to-fold RMSE deviation), and refits the winner on
 sizes 10-400. It evaluates that model once on the isolated 410-500 test band.
 The candidate comparison is saved as `tuning_results.json`; the selected
