@@ -1,17 +1,9 @@
-.git
-.venv
-venv
-env
-__pycache__
-*.py[cod]
-.pytest_cache
-.coverage
-htmlcov
-data/raw
-data/processed
-*.sqlite3
-*.db
-*.log
-experiments/runs
-experiments/reports
-experiments/processed
+# Keep the Docker build context to application code and dependencies.
+# Raw graphs and experiment artifacts are mounted as volumes at runtime.
+**
+!Dockerfile
+!requirements.txt
+!src/
+!src/**
+!experiments/
+!experiments/*.py
