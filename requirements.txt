@@ -2,7 +2,7 @@ lightgbm
 numpy
 pandas
 scikit-learn
-networkx
+networkx==3.6.1
 torch_geometric
 pytest
 openpyxl

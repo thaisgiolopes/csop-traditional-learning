@@ -35,6 +35,7 @@ from src.experiments.csop_presets import (
     build_csop_configs,
 )
 from src.experiments.config import ExperimentConfig
+from src.experiments.database import ExperimentDatabase
 from src.model.lightgbm_model import LightGBMModel
 
 
@@ -76,11 +77,22 @@ def _add_run_arguments(
     parser: argparse.ArgumentParser,
     *,
     include_split_options: bool = True,
+    include_sample_cache: bool = True,
 ) -> None:
     parser.add_argument("--samples", type=int)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-attempts", type=int, default=5_000)
     parser.add_argument("--output-root", type=Path)
+    if include_sample_cache:
+        parser.add_argument(
+            "--sample-cache-root",
+            type=Path,
+            help=(
+                "Directory containing experiments.sqlite3 with reusable "
+                "candidate samples. Sample tables are copied into the new "
+                "output database; experiment results stay under --output-root."
+            ),
+        )
     parser.add_argument("--n-estimators", type=int, default=100)
     parser.add_argument("--learning-rate", type=float, default=0.05)
     parser.add_argument("--num-leaves", type=int, default=31)
@@ -166,6 +178,34 @@ def _output_paths(root: Path) -> dict[str, str]:
         "report_path": str(resolved_root / "reports" / "experiments.xlsx"),
         "processed_root": str(resolved_root / "processed"),
     }
+
+
+def _import_sample_cache(
+    configs: Sequence[ExperimentConfig],
+    sample_cache_root: Path | None,
+) -> int | None:
+    if sample_cache_root is None:
+        return None
+    if not configs:
+        raise ValueError("Cannot import a sample cache without experiment configs.")
+
+    source_database = (
+        sample_cache_root.expanduser().resolve() / "experiments.sqlite3"
+    )
+    if not source_database.is_file():
+        raise FileNotFoundError(
+            f"No experiments.sqlite3 found under sample cache root: "
+            f"{sample_cache_root}"
+        )
+    output_database = Path(configs[0].output["database_path"])
+    with ExperimentDatabase(output_database) as database:
+        sample_count = database.import_sample_cache(source_database)
+    print(
+        f"Imported reusable sample cache from {source_database}; "
+        f"{sample_count} sample record(s) available in the results database.",
+        flush=True,
+    )
+    return sample_count
 
 
 def _selection(
@@ -435,7 +475,11 @@ def _parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Select sizes 10, 20, ..., 500.",
         )
-        _add_run_arguments(action_parser, include_split_options=False)
+        _add_run_arguments(
+            action_parser,
+            include_split_options=False,
+            include_sample_cache=False,
+        )
     return parser
 
 
@@ -571,6 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if pilot:
             print("Validated pilot configurations; starting selected pilot runs.")
+        _import_sample_cache(configs, args.sample_cache_root)
         return _run_configs(configs)
     except (FileNotFoundError, TypeError, ValueError) as error:
         parser.error(str(error))

@@ -998,6 +998,105 @@ class ExperimentDatabase:
             for row in rows
         ]
 
+    def import_sample_cache(self, source_path: str | Path) -> int:
+        """Copy candidate-generation tables from another database.
+
+        Experiment records and results stay in this database; the source
+        database is only read. Returns the number of sample rows available
+        after the import.
+        """
+        self._ensure_open()
+        source = Path(source_path).expanduser().resolve()
+        if not source.is_file():
+            raise FileNotFoundError(f"Sample cache database not found: {source}")
+        if source == self._database_path.expanduser().resolve():
+            row = self._connection.execute(
+                "SELECT COUNT(*) AS count FROM samples"
+            ).fetchone()
+            return int(row["count"])
+
+        self._connection.execute(
+            "ATTACH DATABASE ? AS sample_cache", (str(source),)
+        )
+        try:
+            source_tables = {
+                row["name"]
+                for row in self._connection.execute(
+                    "SELECT name FROM sample_cache.sqlite_master "
+                    "WHERE type = 'table'"
+                )
+            }
+            required_tables = {
+                "samples",
+                "sample_generation_streams",
+                "sample_generations",
+            }
+            if not required_tables.issubset(source_tables):
+                missing = sorted(required_tables - source_tables)
+                raise ValueError(
+                    "Sample cache is missing tables: " + ", ".join(missing)
+                )
+
+            conflicting_sample = self._connection.execute(
+                """SELECT 1
+                   FROM main.samples AS current
+                   JOIN sample_cache.samples AS cached USING (sample_id)
+                   WHERE current.graph_fingerprint != cached.graph_fingerprint
+                      OR current.vertices_json != cached.vertices_json
+                      OR current.edges_json != cached.edges_json
+                   LIMIT 1"""
+            ).fetchone()
+            if conflicting_sample is not None:
+                raise ValueError(
+                    "The sample cache contains a sample identity conflict."
+                )
+
+            conflicting_sequence = self._connection.execute(
+                """SELECT 1
+                   FROM main.sample_generations AS current
+                   JOIN sample_cache.sample_generations AS cached
+                     USING (compatibility_key, sequence_index)
+                   WHERE current.sample_id != cached.sample_id
+                   LIMIT 1"""
+            ).fetchone()
+            if conflicting_sequence is not None:
+                raise ValueError(
+                    "The sample cache contains a generation sequence conflict."
+                )
+
+            with self._connection:
+                self._connection.execute(
+                    """INSERT OR IGNORE INTO main.samples
+                       (sample_id, graph_id, graph_fingerprint, vertices_json,
+                        edges_json, created_at)
+                       SELECT sample_id, graph_id, graph_fingerprint,
+                              vertices_json, edges_json, created_at
+                       FROM sample_cache.samples"""
+                )
+                self._connection.execute(
+                    """INSERT INTO main.sample_generation_streams
+                       (compatibility_key, next_index)
+                       SELECT compatibility_key, next_index
+                       FROM sample_cache.sample_generation_streams
+                       WHERE 1
+                       ON CONFLICT (compatibility_key) DO UPDATE SET
+                           next_index = MAX(next_index, excluded.next_index)"""
+                )
+                self._connection.execute(
+                    """INSERT OR IGNORE INTO main.sample_generations
+                       (compatibility_key, sequence_index, sample_id,
+                        generation_metadata_json, created_at)
+                       SELECT compatibility_key, sequence_index, sample_id,
+                              generation_metadata_json, created_at
+                       FROM sample_cache.sample_generations"""
+                )
+            row = self._connection.execute(
+                "SELECT COUNT(*) AS count FROM main.samples"
+            ).fetchone()
+            return int(row["count"])
+        finally:
+            self._connection.execute("DETACH DATABASE sample_cache")
+
     def associate_samples_with_experiment(
         self,
         *,

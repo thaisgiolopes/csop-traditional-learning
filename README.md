@@ -752,6 +752,23 @@ sizes 10-400. It evaluates that model once on the isolated 410-500 test band.
 The candidate comparison is saved as `tuning_results.json`; the selected
 hyperparameters are also recorded in `metrics.json` and the model manifest.
 
+To read previously sampled candidates from one directory while saving the new
+run elsewhere, pass `--sample-cache-root`. The cache directory must contain
+`experiments.sqlite3`; only its candidate-sample tables are copied into the new
+results database, leaving the source cache unchanged. For example:
+
+```bash
+python -m experiments.run_csop_experiments run --graph amazon \
+  --all-sizes --samples 100 --seed 42 \
+  --split-strategy fixed_size_bands --folds 5 \
+  --sample-cache-root experiments/csop-fixed-bands-amazon \
+  --output-root experiments/grid-search-amazon
+```
+
+The cache must match the graph, seed, generation settings, and NetworkX
+version. Check each run's `metadata/*/sample_request.json` for `reused_count`
+and `generated_count` to confirm the cache matched.
+
 Measure transfer to an unseen input graph with a source-only model:
 
 ```bash
